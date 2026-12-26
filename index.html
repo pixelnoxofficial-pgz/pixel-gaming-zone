@@ -596,6 +596,9 @@ var custSess='',pubOpen=false,lgOpen=false,pubLast='';
 (function(){
   try{Pub.site=JSON.parse(lsGet('pgz_site','null'))}catch(e){}
   try{Pub.h=JSON.parse(lsGet('pgz_pub_h','{}'))||{}}catch(e){Pub.h={}}
+  /* hashes only mean something for the Firebase project they were published to */
+  if(lsGet('pgz_pub_proj','')!==(FIREBASE_CONFIG.projectId||'')){Pub.h={};lsSet('pgz_pub_h','{}');lsSet('pgz_pub_t','0');lsSet('pgz_pub_proj',FIREBASE_CONFIG.projectId||'')}
+  Pub.last=+lsGet('pgz_pub_t','0')||0;
   try{Pub.rev=JSON.parse(lsGet('pgz_pub_rev','[]'))||[]}catch(e){Pub.rev=[]}
   custSess=String(lsGet('pgz_cust','')||'');
   try{CP.doc=custSess?JSON.parse(lsGet('pgz_cdoc','null')):null}catch(e){}
@@ -654,7 +657,7 @@ function siteDoc(){
   S.rates.forEach(function(c){
     var n=S.systems.filter(function(x){return x.cat===c.id&&x.status!=='maintenance'}).length,sl=slabsOf(c);
     if(!n||!sl.length)return;
-    o.rates.push({id:c.id,n:c.name,cnt:n,sl:sl.map(function(x){return [x.m,x.p]}),ext:extraPrice(c,10)});
+    o.rates.push({id:c.id,n:c.name,cnt:n,sl:sl.map(function(x){return {m:x.m,p:x.p}}),ext:extraPrice(c,10)});
   });
   liveArr('happy').forEach(function(h){if(h.on)o.happy.push({n:h.name||'Happy Hour',pct:+h.pct||0,f:h.from||'',t:h.to||'',d:(h.days||[]).slice(),c:(h.cats||[]).map(function(id){var c=cat(id);return c?c.name:''}).filter(Boolean)})});
   liveArr('combos').forEach(function(x){if(x.on)o.combos.push({n:x.name,m:+x.min||0,p:+x.price||0,c:(x.cat&&cat(x.cat))?cat(x.cat).name:''})});
@@ -664,12 +667,12 @@ function siteDoc(){
 /* one small document per customer (found only by its hash): name, ID, points, udhaar. NO total spent, NO booking / bill history. */
 function portalDocs(){
   var out={},dm={},L=lyCfg(),pm=ptsMap();
-  dues().forEach(function(e){var c=custMatch(e.name,e.phone);if(!c)return;var d=dm[c.id]||(dm[c.id]={due:0,bl:[]});d.due=r2(d.due+e.due);e.bills.forEach(function(b){d.bl.push([b.ts||0,r2(b.due)])})});
+  dues().forEach(function(e){var c=custMatch(e.name,e.phone);if(!c)return;var d=dm[c.id]||(dm[c.id]={due:0,bl:[]});d.due=r2(d.due+e.due);e.bills.forEach(function(b){d.bl.push({t:b.ts||0,d:r2(b.due)})})});
   liveArr('cust').forEach(function(c){
     var pin=String(c.pin||''),cid=String(c.cid||'');
     if(!cid||!/^\d{6}$/.test(pin))return;
     var d=dm[c.id]||{due:0,bl:[]},bal=pm[c.id]||0,md=c.member?(c.disc>0?+c.disc:(+cfg().memberDisc||0)):0;
-    d.bl.sort(function(a,b){return b[0]-a[0]});
+    d.bl.sort(function(a,b){return b.t-a.t});
     var doc={n:String(c.name||'').slice(0,40),c:cid,p:Math.round(bal),due:d.due,bl:d.bl.slice(0,40),m:c.member?1:0,md:md};
     out[pkey(cid,pin)]={k:'c',id:c.id,doc:doc};
     var ph=phone10(c.phone);if(ph.length===10)out[pkey(ph,pin)]={k:'m',id:c.id,doc:doc};
@@ -678,22 +681,28 @@ function portalDocs(){
 }
 
 /* --- publishing: only changed documents are written; other devices' stale keys are removed through cust.pk --- */
-function pubSave(){lsSet('pgz_pub_h',JSON.stringify(Pub.h));lsSet('pgz_pub_rev',JSON.stringify(Pub.rev))}
+function pubSave(){lsSet('pgz_pub_t',String(Pub.last||0));lsSet('pgz_pub_h',JSON.stringify(Pub.h));lsSet('pgz_pub_rev',JSON.stringify(Pub.rev))}
 function queueRevoke(keys){(keys||[]).forEach(function(k){if(k&&Pub.rev.indexOf(k)<0)Pub.rev.push(k)});pubSave()}
-function schedulePublish(ms){clearTimeout(Pub.t);Pub.t=setTimeout(function(){publishAll();provisionAll()},ms==null?1200:ms)}
+function schedulePublish(ms){clearTimeout(Pub.t);Pub.t=setTimeout(function(){publishAll();try{provisionAll()}catch(e){console.warn(e)}},ms==null?1200:ms)}
 function pubReady(){return cloudConfigured()&&Sync.db&&Sync.fs&&admin&&Auth.user&&Sync.hydrated}
+/* Firestore rejects undefined values and a throw here used to leave 'Pub.busy' stuck forever: never let that happen silently */
+function pclean(o){return JSON.parse(JSON.stringify(o))}
 function publishAll(){
+  try{return publishAll0()}
+  catch(e){Pub.busy=false;Pub.err=(e&&(e.code||e.message))||'error';console.warn('publish failed',e);updPubInfo();return Promise.resolve()}
+}
+function publishAll0(){
   if(!pubReady())return Promise.resolve();
   if(Pub.busy){Pub.again=true;return Promise.resolve()}
   Pub.busy=true;
-  var F=Sync.fs,db=Sync.db,ops=[],nh={},site=siteDoc(),sj=JSON.stringify(site),docs=portalDocs(),pkUpd=[],now=Date.now();
+  var F=Sync.fs,db=Sync.db,ops=[],nh={},site=pclean(siteDoc()),sj=JSON.stringify(site),docs=portalDocs(),pkUpd=[],now=Date.now();
   var pref=function(k){return F.doc(db,'portal',k)};
   if(Pub.h.site!==hsh(sj)){ops.push(['set',F.doc(db,PUBLIC_DOC[0],PUBLIC_DOC[1]),Object.assign({t:now},site)])}
   nh.site=hsh(sj);
   var keyOf={};
   Object.keys(docs).forEach(function(k){
     var it=docs[k],j=JSON.stringify(it.doc),h=hsh(j);nh['p:'+k]=h;(keyOf[it.id]=keyOf[it.id]||[]).push(k);
-    if(Pub.h['p:'+k]!==h)ops.push(['set',pref(k),Object.assign({t:now},it.doc)]);
+    if(Pub.h['p:'+k]!==h)ops.push(['set',pref(k),Object.assign({t:now},pclean(it.doc))]);
   });
   var cur={};
   Object.keys(Pub.h).forEach(function(k){if(k.indexOf('p:')===0)cur[k.slice(2)]=1});
@@ -703,7 +712,7 @@ function publishAll(){
     var nk=(keyOf[c.id]||[]).slice().sort(),ok=(c.pk||[]).slice().sort();
     if(nk.join()!==ok.join()){ok.forEach(function(k){if(nk.indexOf(k)<0)ops.push(['del',pref(k)])});pkUpd.push([c.id,nk])}
   });
-  if(!ops.length&&!pkUpd.length){Pub.busy=false;return Promise.resolve()}
+  if(!ops.length&&!pkUpd.length){Pub.busy=false;if(!Pub.last){Pub.last=Date.now();pubSave()}Pub.err='';updPubInfo();return Promise.resolve()}
   var chunks=[],i;for(i=0;i<ops.length;i+=300)chunks.push(ops.slice(i,i+300));
   var run=function(n){
     if(n>=chunks.length)return Promise.resolve();
@@ -771,6 +780,7 @@ function maybeListen(){
 function onAuthUser(user){
   Auth.ready=true;Auth.user=user||null;
   if(!user){
+    Sync.why='Firebase me login nahi hai — Login → Admin se dobara login karo';
     if(admin&&!Auth.offline)authKick('Session khatam ho gaya — dobara login karo');
     return;
   }
@@ -877,9 +887,9 @@ function dueOfCust(c){return dues().find(function(e){var m=custMatch(e.name,e.ph
 
 
 /* ================= CLOUD SYNC ================= */
-var Sync={state:'SYNCING',db:null,ref:null,fs:null,hydrated:false,last:0,unsub:null,pushT:null,pushing:false,again:false,starting:false};
+var Sync={why:'',state:'SYNCING',db:null,ref:null,fs:null,hydrated:false,last:0,unsub:null,pushT:null,pushing:false,again:false,starting:false};
 var cloudConfigured=function(){return !!(FIREBASE_CONFIG.apiKey&&FIREBASE_CONFIG.projectId)};
-function setPill(st){Sync.state=st;renderHdr();renderDrawer();updSyncInfo()}
+function setPill(st){Sync.state=st;if(st==='LIVE')Sync.why='';renderHdr();renderDrawer();updSyncInfo()}
 function updSyncInfo(){var sb=$('#syncInfo');if(sb)sb.innerHTML=syncInfoHtml()}
 var dynImport=function(u){return new Function('u','return import(u)')(u)};
 function initCloud(){
@@ -891,7 +901,7 @@ function initCloud(){
   Promise.all([dynImport(base+'firebase-app.js'),dynImport(base+'firebase-firestore.js'),dynImport(base+'firebase-auth.js')]).then(function(r){
     var app=r[0].initializeApp(FIREBASE_CONFIG);Sync.fs=r[1];Sync.db=Sync.fs.getFirestore(app);
     Sync.ref=Sync.fs.doc.apply(null,[Sync.db].concat(DOC_PATH));Sync.starting=false;cloudSdkReady(r[0],r[2],app);
-  }).catch(function(e){clearTimeout(fb);Sync.starting=false;console.warn('Cloud unavailable',e);setPill(navigator.onLine?'LOCAL':'OFFLINE')});
+  }).catch(function(e){clearTimeout(fb);Sync.starting=false;console.warn('Cloud unavailable',e);Sync.why='Firebase ka code load nahi hua (internet, ad-blocker ya Private DNS check karo)';setPill(navigator.onLine?'LOCAL':'OFFLINE')});
 }
 function listen(){
   if(Sync.unsub)Sync.unsub();
@@ -900,7 +910,7 @@ function listen(){
     var cloud=null;if(snap.exists()){try{cloud=JSON.parse(snap.data().json)}catch(e){}}
     Sync.hydrated=true;Sync.last=Date.now();setPill('LIVE');
     if(autoSync())applyCloud(cloud);
-  },function(err){console.warn(err);setPill(navigator.onLine?'LOCAL':'OFFLINE');if(err&&err.code==='permission-denied'&&cloudConfigured()&&Auth.user){if(role==='staff')authKick('Is account ko ab access nahi hai — owner se baat karo');else toast('Cloud permission denied — Firebase rules / admin UID check karo')}});
+  },function(err){console.warn(err);Sync.why=cloudWhy(err);setPill(navigator.onLine?'LOCAL':'OFFLINE');if(err&&err.code==='permission-denied'&&cloudConfigured()&&Auth.user){if(role==='staff')authKick('Is account ko ab access nahi hai — owner se baat karo');else toast('Cloud permission denied — Firebase rules / admin UID check karo')}});
 }
 function applyCloud(cloud){
   var merged=cloud?merge(S,cloud):S,chg=canon(merged)!==canon(S);
@@ -927,15 +937,26 @@ function pushNow(){
     });
   }).then(function(m){
     S=merge(S,m);persist();Sync.last=Date.now();Sync.hydrated=true;setPill('LIVE');render();schedulePublish();
-  }).catch(function(e){console.warn(e);setPill(navigator.onLine?'LOCAL':'OFFLINE')})
+  }).catch(function(e){console.warn(e);Sync.why=cloudWhy(e);setPill(navigator.onLine?'LOCAL':'OFFLINE')})
   .then(function(){Sync.pushing=false;if(Sync.again){Sync.again=false;schedulePush(200)}});
 }
 function syncNow(manual){
   if(!cloudConfigured()){if(manual)toast('Cloud not configured — everything is saved on this device');return}
   if(!Sync.ref){if(manual)toast('Connecting to cloud…');initCloud();return}
-  pushNow().then(function(){if(manual&&Sync.state==='LIVE')toast('Synced ✓')});
+  pushNow().then(function(){if(manual){if(Sync.state==='LIVE')toast('Synced ✓');else if(Sync.why)toast('⚠ '+Sync.why)}});
 }
-function syncInfoHtml(){return 'Last synced: '+(Sync.last?fmt12(Sync.last):'—')}
+function syncLastText(){return 'Last synced: '+(Sync.last?fmt12(Sync.last):'—')}
+function cloudWhy(e){
+  var c=(e&&e.code)||'',m=String((e&&e.message)||e||'');
+  if(c==='permission-denied'||/permission/i.test(m))return 'Firestore ne mana kar diya (permission-denied): rules me admin UID galat hai ya rules publish nahi hue';
+  if(c==='unavailable'||/offline|network|failed to get/i.test(m))return 'Firestore tak pahunch nahi pa raha (internet, ad-blocker ya Private DNS check karo)';
+  if(c==='failed-precondition'||/has not been used|disabled/i.test(m))return 'Firestore database ya API abhi ON nahi hai (Firebase console me Firestore Database check karo)';
+  return ((c?c+': ':'')+m).slice(0,140)||'Cloud error';
+}
+function syncInfoHtml(){
+  var w=Sync.why&&Sync.state!=='LIVE'&&Sync.state!=='SYNCING'?'<br><span style="color:var(--cr);white-space:normal">⚠ '+esc(Sync.why)+'</span>':'';
+  return syncLastText()+w;
+}
 function autoSyncTrigger(){if(cloudConfigured()&&admin&&Auth.ready&&!Auth.user&&Auth.offline){authKick('Internet aa gaya — cloud ke liye dobara login karo');return}if(true){if(!Sync.ref)initCloud();else if(autoSync())syncNow(false)}}
 
 /* ================= ALARM / AUDIO ================= */
@@ -1058,7 +1079,7 @@ function renderDrawer(){
     h+='<button class="di '+(view===n[0]?'on':'')+'" data-a="nav" data-v="'+n[0]+'"><span>'+n[1]+'</span>'+esc(n[2])+(n[0]==='udhaar'&&Claims.list.length?'<b class="cnt">'+Claims.list.length+'</b>':'')+'</button>';
   });
   h+='<div class="dsep"></div><div class="di" data-a="toggleSync"><span>🔄</span>Auto-Sync<b class="sw '+(autoSync()?'on':'')+'"></b></div>';
-  h+='<button class="di" data-a="syncNow"><span>⬇️</span>Sync Now<small id="drSync">'+syncInfoHtml().replace('Last synced: ','')+'</small></button>';
+  h+='<button class="di" data-a="syncNow"><span>⬇️</span>Sync Now<small id="drSync">'+syncLastText().replace('Last synced: ','')+'</small></button>';
   h+='<div class="di" data-a="toggleSound"><span>🔔</span>Alarm sound<b class="sw '+(soundOn()?'on':'')+'"></b></div><button class="di" data-a="logout"><span>🚪</span>Logout</button>';
   $('#drawer').innerHTML=h;
 }
@@ -1088,20 +1109,21 @@ function doStart(sid,min,customer,phone,price,opts){
   min=open?0:Math.round(+min||0);
   if(!open&&(min<0||min>720||(min<1&&free<1)))return {ok:false,msg:'Minutes must be between 1 and 720'};
   if(min+free>720)return {ok:false,msg:'Paid + free time can be 720 minutes at most'};
-  var c=cat(sy.cat),now=Date.now(),o={id:sid,customer:(customer||'').trim(),phone:(phone||'').trim(),startTime:now,items:[],by:whoName()};
+  var c=cat(sy.cat),now=Date.now(),st=(opts.startAt&&can('price')&&+opts.startAt<=now&&now-opts.startAt<=12*36e5)?+opts.startAt:now,o={id:sid,customer:(customer||'').trim(),phone:(phone||'').trim(),startTime:st,items:[],by:whoName()};
+  if(st<now-60000)o.stEdit=[{from:now,to:st,by:whoName(),ts:now,at:'start'}];
   if(open){
     o.open=true;o.endTime=null;o.planMin=0;o.paidMin=0;o.price=0;
     if(opts.hhPct>0){o.hhPct=+opts.hhPct;o.hh=opts.hh||''}
-    else if(!opts.noHH){var h0=activeHappy(sy.cat);if(h0){o.hhPct=h0.pct;o.hh=h0.name+' −'+h0.pct+'%'}}
+    else if(!opts.noHH){var h0=activeHappy(sy.cat,new Date(st));if(h0){o.hhPct=h0.pct;o.hh=h0.name+' −'+h0.pct+'%'}}
   }else{
     if(min<1)price=0;
     else if(price==null||isNaN(price)){
       if(!c||!c.slabs.length)return {ok:false,msg:'No rate set for '+(sy.cat||'this system')+'. Add a rate first, or type a price.'};
       price=priceFor(c,min);
-      var hh=activeHappy(sy.cat);if(hh){price=Math.round(price*(100-hh.pct)/100);opts.hh=hh.name+' −'+hh.pct+'%'}
+      var hh=activeHappy(sy.cat,new Date(st));if(hh){price=Math.round(price*(100-hh.pct)/100);opts.hh=hh.name+' −'+hh.pct+'%'}
     }
     price=Math.max(0,+price||0);
-    o.endTime=now+(min+free)*60000;o.planMin=min+free;o.paidMin=min;o.price=price;
+    o.endTime=st+(min+free)*60000;o.planMin=min+free;o.paidMin=min;o.price=price;
     if(opts.hh)o.hh=opts.hh;
     if(opts.priceFrom!=null&&+opts.priceFrom!==price&&can('price'))o.priceEdit=[{from:+opts.priceFrom,to:price,by:whoName(),ts:now,at:'start'}];
   }
@@ -1109,8 +1131,9 @@ function doStart(sid,min,customer,phone,price,opts){
   if(opts.combo)o.combo=opts.combo;
   if(opts.items)String(opts.items).split(',').forEach(function(t,i){t=t.trim();if(t)o.items.push({k:'combo',id:'cb'+i,n:'🎁 '+t,p:0,q:1})});
   setSession(sid,o);commit(true);
-  if(open)return {ok:true,msg:'⏲ Stopwatch started on '+sy.name+(free?' · '+free+' min free':'')+(o.hh?' ('+o.hh+')':'')};
-  return {ok:true,msg:'Started '+sy.name+' for '+(min?min+' min · '+rupee(o.price):'🎁 '+free+' min free')+(min&&free?' + '+free+' min free':'')+(o.hh?' ('+o.hh+')':'')};
+  var bk=st<now-60000?' · ⏪ '+fmt12(st)+' se':'';
+  if(open)return {ok:true,msg:'⏲ Stopwatch started on '+sy.name+(free?' · '+free+' min free':'')+(o.hh?' ('+o.hh+')':'')+bk};
+  return {ok:true,msg:'Started '+sy.name+' for '+(min?min+' min · '+rupee(o.price):'🎁 '+free+' min free')+(min&&free?' + '+free+' min free':'')+(o.hh?' ('+o.hh+')':'')+bk};
 }
 function doAddTime(sid,min){
   var s=sess(sid),sy=sysById(sid);if(!s||!sy)return {ok:false,msg:'No running session on that system'};
@@ -1178,13 +1201,13 @@ function sysCard(sy){
     if(open){
       var oc=openCalc(s,sy,now);
       h+='<div class="tm swc mono" data-sw="'+sid+'" data-a="editTimer" data-id="'+sid+'">'+fmtLeft(now-s.startTime)+'</div>';
-      h+='<div class="sm mut">⏲ STOPWATCH · from '+fmt12(s.startTime)+(s.freeMin?' · 🎁 '+s.freeMin+' min free':'')+(s.hh?' · 🔥 '+esc(s.hh):'')+'</div>';
+      h+='<div class="sm mut">⏲ STOPWATCH · from '+fmt12(s.startTime)+(s.freeMin?' · 🎁 '+s.freeMin+' min free':'')+(s.hh?' · 🔥 '+esc(s.hh):'')+(s.stEdit&&s.stEdit.length?' · 🕐✏️':'')+'</div>';
       h+='<div class="row amt"><span class="sm mut">Abhi tak'+(oc.manual?' (✏️ fixed price)':'')+'</span><b class="mono" data-amt="'+sid+'">'+rupee(oc.price)+'</b></div>';
     }else{
       var tot=s.endTime-s.startTime,pct=Math.max(0,Math.min(100,(now-s.startTime)/tot*100));
       h+='<div class="tm mono'+(now>=s.endTime?' over':'')+'" data-tm="'+sid+'" data-a="editTimer" data-id="'+sid+'">'+fmtLeft(s.endTime-now)+'</div>';
       h+='<div class="pgbar'+(now>=s.endTime?' over':(s.endTime-now<tot*.2?' warn':''))+'" data-pg="'+sid+'"><i style="width:'+pct+'%"></i></div>';
-      h+='<div class="sm mut">'+fmt12(s.startTime)+' → '+fmt12(s.endTime)+' · '+Math.round(tot/60000)+' min'+(s.freeMin?' (🎁 '+s.freeMin+' free)':'')+' · <span class="mono">'+rupee(s.price)+'</span>'+(le?' ✏️':'')+(s.combo?' · 🎁 '+esc(s.combo):'')+(s.hh?' · 🔥 '+esc(s.hh):'')+'</div>';
+      h+='<div class="sm mut">'+fmt12(s.startTime)+' → '+fmt12(s.endTime)+' · '+Math.round(tot/60000)+' min'+(s.freeMin?' (🎁 '+s.freeMin+' free)':'')+' · <span class="mono">'+rupee(s.price)+'</span>'+(le?' ✏️':'')+(s.combo?' · 🎁 '+esc(s.combo):'')+(s.hh?' · 🔥 '+esc(s.hh):'')+(s.stEdit&&s.stEdit.length?' · 🕐✏️':'')+'</div>';
     }
     if(cnt)h+='<div class="sm">'+s.items.map(function(l){return esc(l.n)+' ×'+l.q}).join(', ')+(itemsTotal(s)?' · <span class="mono">'+rupee(itemsTotal(s))+'</span>':'')+'</div>';
     h+='<div class="ab">'+bt('editTimer',open?'⏲ → Fixed':'✏️ Timer')+
@@ -1322,9 +1345,11 @@ function stPrice(m){
   else if(c&&c.slabs.length&&min>=1){calc=priceFor(c,min);if(hh&&hhBox&&hhBox.checked)calc=Math.round(calc*(100-hh.pct)/100)}
   m.dataset.calc=String(calc);
   if(!m.dataset.manual)p.value=calc;
-  var pv=$('#stPrev',m);
-  if(open)pv.textContent='⏲ Stopwatch abhi se chalu hoga'+(free?' · shuru ke '+free+' min free':'');
-  else{var tot=min+free;pv.textContent=tot>=1?'Session will end at '+fmt12(Date.now()+tot*60000)+' — '+tot+' min'+(free?' ('+min+' paid + '+free+' free)':''):'Enter minutes'}
+  var pv=$('#stPrev',m),sa=$('#stAt',m),nw=Date.now(),sq=sa?startAtFrom(sa.value,nw):{ts:nw};
+  if(sq.err){pv.textContent=sq.err;return}
+  var t0=sq.ts,bk=nw-t0>=60000;
+  if(open)pv.textContent='⏲ Stopwatch '+(bk?fmt12(t0)+' se (pehle se chal raha tha)':'abhi se')+' chalu hoga'+(free?' · shuru ke '+free+' min free':'');
+  else{var tot=min+free,en=t0+tot*60000;pv.textContent=tot>=1?'Session will end at '+fmt12(en)+' — '+tot+' min'+(free?' ('+min+' paid + '+free+' free)':'')+(bk?' · ⏪ start '+fmt12(t0):'')+(bk&&en<=nw?' · ⚠ time pehle hi khatam':''):'Enter minutes'}
 }
 function startModal(sid){
   var sy=sysById(sid);if(!sy)return;var c=cat(sy.cat),sl=slabsOf(c),def=sl.length?sl[0].m:60;
@@ -1337,6 +1362,7 @@ function startModal(sid){
     '<div data-p="open" hidden><div class="prev" style="margin-top:10px">⏲ Time fix nahi — abhi se chalu hoga. Customer jab khatam kare tab <b>■ Stop &amp; Bill</b> dabao. Amount rate card se banega (kam se kam '+(+cfg().swMin||0)+' min, '+(Math.round(+cfg().swStep)||5)+' min ke step mein). Price baad mein bhi edit ho sakta hai.</div></div>'+
     (hh?'<label class="ck"><input type="checkbox" id="stHH" data-f="stHH" checked> 🔥 Happy Hour: '+esc(hh.name)+' — '+hh.pct+'% off</label>':'')+
     (cf?'<label>🎁 Free minutes (optional)</label><div class="row" style="gap:6px;justify-content:flex-start;flex-wrap:wrap"><input id="stFree" data-f="stFree" type="number" inputmode="numeric" min="0" value="0" style="width:92px" aria-label="Free minutes">'+[5,10,15,30].map(function(n){return '<button type="button" class="btn gh sm" data-a="stFreeSet" data-m="'+n+'">'+n+'</button>'}).join('')+'<button type="button" class="btn gh sm" data-a="stFreeSet" data-m="0" aria-label="Clear free minutes">✕</button></div><input id="stFreeWhy" placeholder="Reason (optional) — jaise bonus / compensation" maxlength="40" style="margin-top:6px" autocomplete="off">':'')+
+    (cp?'<label>🕐 Session pehle se chal raha hai? (optional)</label><div class="row" style="gap:6px;justify-content:flex-start;flex-wrap:wrap"><input id="stAt" data-f="stAt" type="time" style="width:150px" aria-label="Asli start time"><button type="button" class="btn gh sm" data-a="stAtNow">Abhi</button></div><div class="sm mut">Khali = abhi se start. Asli start time daaloge to timer wahi se chalega.</div>':'')+
     '<div class="prev" id="stPrev"></div><div class="err" id="stErr"></div><button class="btn em big" style="margin-top:0" data-a="stGo" data-id="'+esc(sid)+'">▶ Start Session</button>';
   var m=openModal(h,'start');m.dataset.sid=sid;m.dataset.mode='fixed';stPrice(m);
   var first=$('.chip',m);if(first&&sl.length)first.classList.add('on');
@@ -1344,6 +1370,17 @@ function startModal(sid){
 function custModal(sid){
   var s=sess(sid);if(!s)return;
   openModal(mh('Edit Customer')+'<label>Name</label><input id="cName" value="'+esc(s.customer)+'" placeholder="Walk-in" autocomplete="off"><label>Phone</label><input id="cPhone" type="tel" inputmode="tel" maxlength="15" value="'+esc(s.phone)+'"><button class="btn cy big" data-a="custSave" data-id="'+esc(sid)+'">Save</button>','cust');
+}
+/* --- real start time (session already running before it was entered here) --- */
+function hhmm(ts){var d=new Date(ts);return pad(d.getHours())+':'+pad(d.getMinutes())}
+function startAtFrom(v,now){
+  v=String(v||'').trim();if(!v)return {ts:now,same:true};
+  var p=/^(\d{1,2}):(\d{2})/.exec(v);if(!p||+p[1]>23||+p[2]>59)return {err:'Start time sahi se daalo'};
+  var d=new Date(now);d.setHours(+p[1],+p[2],0,0);var ts=d.getTime();
+  if(ts>now+60000)ts-=86400000;          /* later than now -> it was before midnight */
+  if(ts>now)ts=now;
+  if(now-ts>12*3600000)return {err:'12 ghante se purana start time nahi chalega'};
+  return {ts:ts};
 }
 /* --- timer editor --- */
 function tmSetAp(m){$$('[data-a="tmAp"]',m).forEach(function(b){b.classList.toggle('on',b.dataset.v===m.dataset.ap)})}
@@ -1382,6 +1419,7 @@ function timerModal(sid){
   '<div data-p="total" hidden><label>Total session minutes</label><input id="tmTot" data-f="tm" type="number" inputmode="numeric" min="1" value="'+totDef+'"></div>'+
   '<div class="prev" id="tmPrev"></div>'+
   (open?(can('price')?'<label>Price ₹ (khali = rate card se)</label><input id="tmPrice" type="number" inputmode="decimal" min="0" placeholder="auto">':''):'<label class="ck"><input type="checkbox" id="tmFix" checked> Keep Fixed Price unchanged ('+rupee(s.price)+')</label>')+
+  (can('price')?'<div class="card" style="margin-top:12px;padding:.7rem .8rem"><b>🕐 Start time badlo</b><div class="sm mut" style="margin-top:2px">Abhi start: '+fmt12(s.startTime)+' — agar session pehle shuru ho chuka tha to asli time daalo.</div><div class="row" style="gap:6px;justify-content:flex-start;flex-wrap:wrap;margin-top:8px"><input id="tmSt" data-f="tmSt" type="time" value="'+hhmm(s.startTime)+'" style="width:150px" aria-label="Start time"><button class="btn cy sm" data-a="tmStart" data-id="'+sd+'">Save start time</button></div><div class="sm" id="tmStPrev" style="margin-top:6px"></div></div>':'')+
   '<div class="btns" style="margin-top:12px"><button class="btn cy grow" id="tmSave" data-a="tmSave" data-id="'+sd+'">'+(open?'Set Fixed Time':'Save Timer')+'</button><button class="btn cr" data-a="cancelNoBill" data-id="'+sd+'">Cancel (No Bill)</button></div>';
   var m=openModal(html,'timer');m.dataset.sid=sid;m.dataset.mode='finish';m.dataset.ap=h>=12?'PM':'AM';tmSetAp(m);tmUpdate(m);
 }
@@ -2417,7 +2455,8 @@ function renderSheet(){
 
 /* --- public front page --- */
 var fmtDays=function(d){return (!d||!d.length||d.length>=7)?'Roz':d.slice().sort().map(function(x){return DAYF[x].slice(0,3)}).join(', ')};
-function planRows(sl){return sl.map(function(x){return '<div class="rl"><span>'+(x[0]>=60&&x[0]%60===0?(x[0]/60)+' hr':x[0]+' min')+'</span><b class="mono">'+rupee(x[1])+'</b></div>'}).join('')}
+/* Firestore cannot store arrays inside arrays, so slabs are {m,p} objects (the old [m,p] shape is still read) */
+function planRows(sl){return sl.map(function(x){var m=x.m!=null?x.m:x[0],p=x.p!=null?x.p:x[1];return '<div class="rl"><span>'+(m>=60&&m%60===0?(m/60)+' hr':m+' min')+'</span><b class="mono">'+rupee(p)+'</b></div>'}).join('')}
 function ratesHtml(s){
   var h='';
   if(s.rates&&s.rates.length){
@@ -2442,7 +2481,7 @@ function pubTop(right){return '<div class="ptop"><div class="brand pbrand">'+esc
 function brand0(){var s=siteView();return (s&&s.shop)||brand()}
 function landingHtml(){
   var s=siteView(),top=pubTop('<button class="btn cy sm" data-a="lgOpen">👤 Login</button>');
-  if(!s)return top+'<div class="pmain"><div class="hero"><div class="hbrand brand">'+esc(brand())+'</div><div class="hstat">'+(Pub.siteLoaded?'Cafe ki details jald hi yahan aayengi':'Loading…')+'</div></div></div>';
+  if(!s)return top+'<div class="pmain"><div class="hero"><div class="hbrand brand">'+esc(brand())+'</div><div class="hstat">'+(Pub.siteErr?'Details load nahi ho pa rahi ('+esc(Pub.siteErr)+'). Thodi der baad dobara kholo.':Pub.siteLoaded?'Cafe ki details jald hi yahan aayengi':'Loading…')+'</div></div></div>';
   var st=openState(s.hrs||{}),links='',mob=String(s.mob||''),ig=safeUrl(s.ig),mp=safeUrl(s.map),hr=s.hrs||{};
   if(mob.length===10)links+='<a class="btn cy" href="tel:+91'+esc(mob)+'">📞 Call</a><a class="btn gh" href="https://wa.me/91'+esc(mob)+'" target="_blank" rel="noopener">💬 WhatsApp</a>';
   if(mp)links+='<a class="btn gh" href="'+esc(mp)+'" target="_blank" rel="noopener">📍 Directions</a>';
@@ -2472,7 +2511,7 @@ function custPortalHtml(){
   if(L)h+='<div class="sm mut" style="margin-top:6px">⭐ '+esc(lyText(s))+'</div>';
   h+='<section class="psec"><h2>Mera Udhaar</h2>';
   if(d.due>0){
-    h+='<div class="card"><div class="lines" style="margin-top:0">'+(d.bl||[]).map(function(b){return '<div class="ln"><span class="mut">'+fmtDT(b[0])+'</span><b class="mono neg">'+rupee(b[1])+'</b></div>'}).join('')+'</div>';
+    h+='<div class="card"><div class="lines" style="margin-top:0">'+(d.bl||[]).map(function(b){return '<div class="ln"><span class="mut">'+fmtDT(b.t!=null?b.t:b[0])+'</span><b class="mono neg">'+rupee(b.d!=null?b.d:b[1])+'</b></div>'}).join('')+'</div>';
     if(cl&&Date.now()-cl.ts<172800000&&d.due>=cl.due0)h+='<div class="prev" style="margin-top:10px">⏳ '+rupee(cl.amt)+' ka payment claim bheja ('+fmtDT(cl.ts)+') — cafe staff verify karke udhaar kam kar denge.</div>';
     h+='<button class="btn cy big" data-a="cpPay">💳 UPI se udhaar pay karo</button></div>';
   }else h+='<div class="empty">Koi udhaar baaki nahi. 🎉</div>';
@@ -2514,7 +2553,7 @@ function cafeCard(){
     '<div class="two"><div><label>Khulta hai</label><input type="time" data-f="setStr" data-k="cafeOpen" value="'+esc(s.cafeOpen||'')+'"></div><div><label>Band hota hai</label><input type="time" data-f="setStr" data-k="cafeClose" value="'+esc(s.cafeClose||'')+'"></div></div>'+
     '<label>Weekly off</label><select data-f="setStr" data-k="cafeOff"><option value="">Koi off nahi</option>'+DAYF.map(function(d,i){return '<option value="'+i+'"'+(String(s.cafeOff)===String(i)?' selected':'')+'>'+d+'</option>'}).join('')+'</select>'+
     '<label>Notice (optional)</label>'+inp('cafeNote','jaise: Aaj 8 PM ke baad band',140)+
-    '<div class="prev" style="margin-top:12px">Front page par abhi: <b>'+esc(st.known?st.text:'Timing set nahi hai — upar open / close time bharo')+'</b></div><div class="sm mut" id="pubInfo" style="margin-top:8px">'+pubInfoHtml()+'</div></div>';
+    '<div class="prev" style="margin-top:12px">Front page par abhi: <b>'+esc(st.known?st.text:'Timing set nahi hai — upar open / close time bharo')+'</b></div><div class="sm mut" id="pubInfo" style="margin-top:8px">'+pubInfoHtml()+'</div>'+(cloudConfigured()?'<button class="btn gh sm" data-a="pubNow" style="margin-top:8px">↻ Front page abhi update karo</button>':'')+'</div>';
 }
 
 /* --- udhaar view: customer UPI claims waiting for the counter to confirm --- */
@@ -2546,6 +2585,7 @@ A.pill=function(){
   if(!cloudConfigured()){toast('Cloud sync is not set up yet — add the Firebase config in index.html. Everything is saved on this device.');return}
   if(!navigator.onLine){toast('Offline — changes are saved on this device and will sync later');return}
   if(!Sync.ref){initCloud();toast('Connecting to cloud…');return}
+  if(Sync.why&&Sync.state!=='LIVE')toast('⚠ '+Sync.why);
   syncNow(true);
 };
 A.toggleSync=function(){var on=autoSync();lsSet(K.auto,on?'0':'1');render();toast(on?'Auto-Sync OFF — use Sync Now to sync manually':'Auto-Sync ON');if(!on)syncNow(true)};
@@ -2610,6 +2650,29 @@ A.tmSave=function(el){
   }else if(!$('#tmFix',m).checked){if(c&&c.slabs.length)n.price=n.paidMin>=1?priceFor(c,n.paidMin):0}
   setSession(sid,n);closeModal('timer');commit(true);toast((s.open?'Fixed time set':'Timer updated')+' — ends '+fmt12(r.end));
 };
+function tmStCalc(m){
+  var s=sess(m.dataset.sid),inp=$('#tmSt',m);if(!s||!inp)return {err:'Session not found'};
+  var now=Date.now(),q=startAtFrom(inp.value,now);if(q.err)return q;
+  var r={ts:q.ts,end:s.open?null:q.ts+(s.endTime-s.startTime)};return r;
+}
+function tmStPrev(m){
+  var p=$('#tmStPrev',m);if(!p)return;var r=tmStCalc(m),now=Date.now();
+  if(r.err){p.textContent=r.err;p.style.color='var(--am)';return}
+  p.style.color='';var el=Math.round((now-r.ts)/60000);
+  p.textContent='Naya start '+fmt12(r.ts)+' ('+fmtDur(el)+' pehle)'+(r.end?' → khatam '+fmt12(r.end)+(r.end<=now?' · ⚠ time pehle hi khatam, checkout karna hoga':''):' · stopwatch wahi se chalega');
+}
+FI.tmSt=FC.tmSt=function(el){tmStPrev(el.closest('.md'))};
+A.tmStart=function(el){
+  var m=el.closest('.md'),sid=el.dataset.id,s=sess(sid);if(!s)return;
+  if(!can('price')){toast('Start time badalne ki permission nahi hai');return}
+  var r=tmStCalc(m);if(r.err){toast(r.err);return}
+  if(r.ts===s.startTime){toast('Start time wahi hai');return}
+  var n=Object.assign({},s,{startTime:r.ts});if(!s.open)n.endTime=r.end;
+  n.stEdit=(s.stEdit||[]).concat([{from:s.startTime,to:r.ts,by:whoName(),ts:Date.now(),at:'timer'}]);
+  setSession(sid,n);closeModal('timer');commit(true);toast('Start time '+fmt12(r.ts)+(r.end?' — ends '+fmt12(r.end):' — stopwatch wahi se'));
+};
+A.stAtNow=function(el){var m=el.closest('.md'),i=$('#stAt',m);if(i){i.value='';stPrice(m)}};
+FI.stAt=FC.stAt=function(el){stPrice(el.closest('.md'))};
 A.cancelNoBill=function(el){
   var sid=el.dataset.id,sy=sysById(sid);
   ask('Cancel the '+(sy?sy.name:'')+' session without billing? Nothing will be charged.','Cancel session',function(){delSession(sid);closeModal('timer');commit(true);toast('Session cancelled — no bill')});
@@ -2791,6 +2854,7 @@ A.stGo=function(el){
   else if(cb){opts.combo=cb.name;opts.items=cb.items}
   else if(sy&&hhBox&&hhBox.checked&&!m.dataset.manual){var hh=activeHappy(sy.cat);if(hh)opts.hh=hh.name+' −'+hh.pct+'%'}
   if(!open&&pr!=='')opts.priceFrom=+m.dataset.calc||0;
+  var sa=$('#stAt',m);if(sa&&sa.value){var q=startAtFrom(sa.value,Date.now());if(q.err){$('#stErr',m).textContent=q.err;return}opts.startAt=q.ts}
   var r=doStart(el.dataset.id,open?0:+$('#stMin',m).value,$('#stName',m).value,$('#stPhone',m).value,(open||pr==='')?null:+pr,opts);
   if(!r.ok){$('#stErr',m).textContent=r.msg;return}
   closeModal('start');toast(r.msg);unlockAudio();ensureAudio();keepAlive();
@@ -2811,7 +2875,7 @@ A.coPay=function(el){
   var pe=[];
   if(s){
     if(s.open){bl.mins=Math.round(b.oc.el);bl.open=true;bl.billedMin=b.oc.billed}else bl.mins=Math.round((s.endTime-s.startTime)/60000);
-    bl.start=s.startTime;if(s.freeMin)bl.freeMin=s.freeMin;pe=(s.priceEdit||[]).slice();delSession(co.sid);
+    bl.start=s.startTime;if(s.stEdit&&s.stEdit.length)bl.stEdit=s.stEdit.slice();if(s.freeMin)bl.freeMin=s.freeMin;pe=(s.priceEdit||[]).slice();delSession(co.sid);
   }else cart={};
   if(b.adj)pe.push({from:b.total0,to:b.total,by:whoName(),ts:now,at:'checkout'});
   if(pe.length)bl.priceEdit=pe;
@@ -3238,6 +3302,11 @@ A.logout=function(){
   Auth.fresh=false;Auth.slug='';Auth.checkin=false;Auth.offline=false;
   stopClaims();if(Sync.unsub){Sync.unsub();Sync.unsub=null}Sync.hydrated=false;
   if(Auth.auth&&Auth.mod)Auth.mod.signOut(Auth.auth).catch(function(){});
+};
+A.pubNow=function(){
+  if(!cloudConfigured()||!pubReady()){toast('Cloud abhi connect nahi hai (LIVE hone ka wait karo)');return}
+  Pub.h={};Pub.last=0;Pub.err='';Pub.busy=false;pubSave();updPubInfo();
+  publishAll().then(function(){toast(Pub.err?'⚠ Update nahi hua: '+Pub.err:'Front page update ho gaya ✓')});
 };
 A.resetMail=function(){
   if(!cloudConfigured()){A.forgot();return}
